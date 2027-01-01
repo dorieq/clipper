@@ -106,7 +106,8 @@ impl Capture {
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                // С запасом: до трёх кадров держит кодер (см. `HwEncoder::submit`).
+                5,
                 size,
             )?;
             pool.FrameArrived(&TypedEventHandler::new(move |_, _| {

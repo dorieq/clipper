@@ -19,19 +19,25 @@ use crate::audio::now;
 use crate::capture::Gpu;
 
 const SHADER: &str = r#"
-cbuffer Params : register(b0) { float time; uint steps; float2 pad; }
+cbuffer Params : register(b0) { float time; uint steps; uint frame; uint width; }
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 p = float2((id << 1) & 2, id & 2);
     return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 float4 ps(float4 pos : SV_Position) : SV_Target {
+    // Верхняя полоска — счётчик кадров: белый столбик сдвигается на 16 точек
+    // с каждым кадром. По нему в записи виден порядок кадров.
+    if (pos.y < 32) {
+        float bar = (frame * 16) % width + 8;
+        return abs(pos.x - bar) < 8 ? float4(1, 1, 1, 1) : float4(0, 0, 0, 1);
+    }
     float2 uv = pos.xy * 0.002;
     float3 color = 0;
     for (uint i = 0; i < steps; i++) {
         uv = float2(sin(uv.y * 1.7 + time + i), cos(uv.x * 1.3 - time)) * 1.1 + uv * 0.5;
         color += float3(uv, uv.x * uv.y) * 0.02;
     }
-    return float4(abs(color), 1);
+    return float4(sin(color) * 0.5 + 0.5, 1);
 }
 "#;
 
@@ -115,6 +121,7 @@ pub fn run(gpu: &Gpu, seconds: u64, steps: u32) -> Result<()> {
         let started = now();
         let mut frame_times: Vec<i64> = Vec::with_capacity(seconds as usize * 1000);
         let mut previous = started;
+        let mut frame = 0u32;
         while now() - started < seconds as i64 * 10_000_000 {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -123,7 +130,8 @@ pub fn run(gpu: &Gpu, seconds: u64, steps: u32) -> Result<()> {
             if GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
                 break;
             }
-            let data = [((now() - started) as f32 / 1e7).to_bits(), steps, 0, 0];
+            let data = [((now() - started) as f32 / 1e7).to_bits(), steps, frame, width as u32];
+            frame += 1;
             context.UpdateSubresource(&params, 0, None, data.as_ptr() as *const _, 0, 0);
             context.OMSetRenderTargets(Some(&[target.clone()]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {

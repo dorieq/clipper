@@ -5,6 +5,8 @@
 //! асинхронные: они сами сообщают событиями, когда готовы принять кадр
 //! и когда готов пакет.
 
+use std::any::Any;
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 
 use windows::core::{Interface, Result, GUID};
@@ -23,6 +25,12 @@ pub struct HwEncoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     allocator: IMFVideoSampleAllocatorEx,
+    /// Кодер читает текстуру захвата напрямую, без копии в свою текстуру.
+    /// Копия целого кадра 60 раз в секунду отнимала у игры около 2% FPS.
+    direct: bool,
+    /// Кадры, отданные напрямую: пакет для кодера и владелец текстуры. Пока
+    /// владелец жив, Windows не перезапишет текстуру следующим кадром.
+    held: VecDeque<(IMFSample, Box<dyn Any>)>,
     codec: Codec,
     width: u32,
     height: u32,
@@ -44,6 +52,19 @@ pub struct HwEncoder {
 
 fn err(text: &str) -> windows::core::Error {
     windows::core::Error::new(E_FAIL, text)
+}
+
+/// Сколько кадров захвата кодер может удерживать одновременно.
+const MAX_HELD: usize = 3;
+
+/// `true`, если на пакет больше никто не ссылается, то есть кодер его отпустил.
+fn sole_owner(sample: &IMFSample) -> bool {
+    unsafe {
+        let raw = sample.as_raw();
+        let vtable = *(raw as *mut *const windows::core::IUnknown_Vtbl);
+        ((*vtable).AddRef)(raw);
+        ((*vtable).Release)(raw) == 1
+    }
 }
 
 fn variant_u32(value: u32) -> VARIANT {
@@ -129,6 +150,10 @@ impl HwEncoder {
                     variant_u32(fps * keyframe_secs),
                     "интервал ключевых кадров",
                 );
+                // Это среднее, а не потолок: на очень сложной картинке кодер NVIDIA
+                // выдаёт в разы больше, и режимы с потолком (CBR, VBR с пиком) этого
+                // не меняют. Тогда в буфер помещается меньше секунд — см. сообщение
+                // о переполнении при сохранении клипа.
                 set_option(&api, &CODECAPI_AVEncCommonMeanBitRate, variant_u32(bitrate), "битрейт");
             }
 
@@ -176,6 +201,9 @@ impl HwEncoder {
                 transform,
                 events,
                 allocator,
+                // Переменная окружения CLIPPER_COPY возвращает путь через копию (для сравнения).
+            direct: std::env::var("CLIPPER_COPY").is_err(),
+                held: VecDeque::new(),
                 codec,
                 width,
                 height,
@@ -225,11 +253,56 @@ impl HwEncoder {
         }
     }
 
-    /// Копирует кадр в текстуру из пула и отдаёт кодеру.
+    /// Отпускает кадры, которые кодер уже прочитал.
+    fn release_finished(&mut self) {
+        // Два последних держим в любом случае: кодер мог взять текстуру и
+        // отпустить пакет раньше, чем закончил её читать.
+        while self.held.len() > 2 && sole_owner(&self.held[0].0) {
+            self.held.pop_front();
+        }
+    }
+
+    unsafe fn submit_direct(&mut self, frame: &ID3D11Texture2D, time: i64, duration: i64) -> Result<IMFSample> {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, frame, 0, false)?;
+        let length = buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+        buffer.SetCurrentLength(length)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(time)?;
+        sample.SetSampleDuration(duration)?;
+        self.transform.ProcessInput(0, &sample, 0)?;
+        Ok(sample)
+    }
+
+    /// Отдаёт кадр кодеру. `owner` — то, что удерживает текстуру кадра от
+    /// перезаписи (кадр захвата); с ним кодер читает текстуру напрямую,
+    /// без него или при занятых кадрах — копию в текстуре из своего пула.
     /// Возвращает `false`, если кадр пришлось пропустить.
-    pub fn submit(&mut self, gpu: &Gpu, frame: &ID3D11Texture2D, time: i64, duration: i64) -> Result<bool> {
+    pub fn submit(
+        &mut self,
+        gpu: &Gpu,
+        frame: &ID3D11Texture2D,
+        time: i64,
+        duration: i64,
+        owner: Option<Box<dyn Any>>,
+    ) -> Result<bool> {
         if self.wants_input == 0 {
             return Ok(false);
+        }
+        self.release_finished();
+        if let (true, true, Some(owner)) = (self.direct, self.held.len() < MAX_HELD, owner) {
+            match unsafe { self.submit_direct(frame, time, duration) } {
+                Ok(sample) => {
+                    self.held.push_back((sample, owner));
+                    self.wants_input -= 1;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    // Не всякий кодер берёт чужую текстуру: дальше работаем с копией.
+                    eprintln!("кодер не принял текстуру захвата напрямую ({e}); перехожу на копирование");
+                    self.direct = false;
+                }
+            }
         }
         unsafe {
             let sample = match self.allocator.AllocateSample() {

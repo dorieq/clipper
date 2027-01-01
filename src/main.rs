@@ -405,7 +405,13 @@ impl FramePicker {
     fn next(
         &mut self,
         cap: &capture::Capture,
-    ) -> Result<Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, i64)>> {
+    ) -> Result<
+        Option<(
+            windows::Graphics::Capture::Direct3D11CaptureFrame,
+            windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+            i64,
+        )>,
+    > {
         let mut latest = None;
         while let Some(f) = cap.try_next_frame() {
             if latest.is_some() {
@@ -421,7 +427,9 @@ impl FramePicker {
             return Ok(None);
         }
         let texture = capture::frame_texture(&frame)?;
-        Ok(Some((texture, ts)))
+        // Кадр возвращается вместе с текстурой: пока он жив, Windows не
+        // перезапишет текстуру следующим кадром.
+        Ok(Some((frame, texture, ts)))
     }
 
     /// Кадр ушёл кодеру: следующий берём не раньше чем через интервал.
@@ -638,9 +646,9 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::Frame) => {
                 enc.poll(&mut ring)?;
-                if let Some((texture, time)) = picker.next(&cap)? {
+                if let Some((frame, texture, time)) = picker.next(&cap)? {
                     frame_delay = frame_delay.min(audio::now() - time);
-                    if enc.submit(gpu, &texture, time, picker.interval)? {
+                    if enc.submit(gpu, &texture, time, picker.interval, Some(Box::new(frame)))? {
                         picker.accepted(time);
                         submitted += 1;
                     } else {
@@ -664,6 +672,18 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
                         let group = args.keyframe_secs as i64 * 10_000_000;
                         let first = clip.packets[0].time;
                         let start = if first >= end - window - group { first } else { end - window };
+                        // Программа работает дольше окна, а видео в буфере меньше:
+                        // кодер превысил битрейт, и старые кадры вытеснены раньше срока.
+                        let overflow = started_at.elapsed() > Duration::from_secs((args.buffer_secs + args.keyframe_secs + 1) as u64)
+                            && first > end - window + 10_000_000;
+                        if overflow {
+                            println!(
+                                "внимание: в буфер поместилось только {:.1} с из {}: картинка слишком сложная для битрейта {} Мбит/с",
+                                (end - first) as f64 / 1e7,
+                                args.buffer_secs,
+                                args.bitrate_mbps
+                            );
+                        }
                         let format = clip::ClipFormat {
                             codec: args.codec,
                             width,
@@ -709,7 +729,14 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
                                         let name = path.rsplit('\\').next().unwrap_or(&path);
                                         t.notify(
                                             "Клип сохранён",
-                                            &format!("{name} — {secs:.0} с, {megabytes:.0} МБ. Щёлкните, чтобы обрезать."),
+                                            &format!(
+                                                "{name} — {secs:.0} с, {megabytes:.0} МБ. {}",
+                                                if overflow {
+                                                    "Клип короче заданного: буфер переполнен, снизьте bitrate или buffer."
+                                                } else {
+                                                    "Щёлкните, чтобы обрезать."
+                                                }
+                                            ),
                                             Some(&path),
                                         );
                                     }
@@ -835,7 +862,7 @@ fn run_record(args: &Args, gpu: &capture::Gpu, output: &str) -> Result<()> {
         if rx.recv_timeout(Duration::from_millis(100)).is_err() {
             continue; // картинка на экране не менялась
         }
-        let Some((texture, time)) = picker.next(&cap)? else { continue };
+        let Some((_frame, texture, time)) = picker.next(&cap)? else { continue };
         let since_start = time - *first.get_or_insert(time);
         if enc.write_frame(gpu, &texture, since_start, picker.interval)? {
             picker.accepted(time);
