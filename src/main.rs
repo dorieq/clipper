@@ -64,6 +64,8 @@ struct Args {
     /// Записывать системный звук и микрофон.
     audio: bool,
     mic: bool,
+    /// Сводить микрофон и системный звук в одну дорожку.
+    mix: bool,
     /// Показывать уведомление о сохранённом клипе.
     notify: bool,
     /// Обрезка клипа: `Some(None)` — самый свежий клип в папке.
@@ -100,6 +102,7 @@ fn parse_args() -> Args {
         seconds: None,
         audio: true,
         mic: true,
+        mix: true,
         notify: true,
         edit: None,
         from: None,
@@ -164,6 +167,7 @@ fn parse_args() -> Args {
             "--no-notify" => a.notify = false,
             "--no-audio" => a.audio = false,
             "--no-mic" => a.mic = false,
+            "--no-mix" => a.mix = false,
             "--out" => a.output = Some(val()),
             "--size" => a.size = Some(pair(&val(), 'x')),
             "--no-trim" => a.trim = false,
@@ -209,6 +213,7 @@ fn apply_setting(a: &mut Args, key: &str, value: &str) -> bool {
         "keyframe" => number(value, &mut a.keyframe_secs),
         "audio" => flag(value, &mut a.audio),
         "mic" => flag(value, &mut a.mic),
+        "mix" => flag(value, &mut a.mix),
         "notify" => flag(value, &mut a.notify),
         "hotkey" => {
             a.hotkey = value.to_string();
@@ -257,6 +262,7 @@ fn usage() -> ! {
          \x20 --bitrate МБИТ          битрейт (по умолчанию 20), --fps N (60), --codec h264|hevc\n\
          \x20 --keyframe N            ключевой кадр каждые N секунд (по умолчанию 2)\n\
          \x20 --no-mic, --no-audio    не писать микрофон; не писать звук совсем\n\
+         \x20 --no-mix                микрофон отдельной второй дорожкой, а не вместе с игрой\n\
          \x20 --no-notify             не показывать уведомление о сохранённом клипе\n\
          \x20 те же настройки лежат в файле clipper.toml рядом с программой\n\
          clipper --edit [ФАЙЛ]        окно просмотра и обрезки клипа (без файла — самый свежий)\n\
@@ -522,12 +528,22 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
     let mut tracks: Vec<audio::Track> = Vec::new();
     if args.audio {
         let window = args.buffer_secs + args.keyframe_secs + 2;
-        tracks.push(audio::Track::start(audio::Source::System, window, stop_audio.clone()));
-        if args.mic {
-            tracks.push(audio::Track::start(audio::Source::Microphone, window, stop_audio.clone()));
+        use audio::Source::{Microphone, System};
+        if args.mic && args.mix {
+            tracks = audio::start_mixed(&[System, Microphone], window, stop_audio.clone());
+        } else {
+            tracks.push(audio::Track::start(System, window, stop_audio.clone()));
+            if args.mic {
+                tracks.push(audio::Track::start(Microphone, window, stop_audio.clone()));
+            }
         }
         let names: Vec<&str> = tracks.iter().map(|t| t.source.label()).collect();
-        println!("звук: {} (отдельными дорожками, AAC 160 кбит/с)", names.join(", "));
+        let layout = match (args.mic, args.mix) {
+            (true, true) => "сведены в одну дорожку",
+            (true, false) => "отдельными дорожками",
+            (false, _) => "одна дорожка",
+        };
+        println!("звук: {} ({layout}, AAC 160 кбит/с)", names.join(", "));
     }
 
     let started_at = Instant::now();
@@ -607,10 +623,7 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
                         };
                         let diag = args.diag;
                         let notifier = tray.as_ref().map(|(t, _)| *t).filter(|_| args.notify);
-                        let sources: Vec<_> = tracks
-                            .iter()
-                            .map(|t| (t.ring.clone(), t.media_type.clone()))
-                            .collect();
+                        let sources = audio::clip_tracks(&tracks);
                         // Запись идёт в отдельном потоке, чтобы не терять кадры.
                         savers.push(std::thread::spawn(move || {
                             // Звук доходит до буфера с небольшой задержкой:

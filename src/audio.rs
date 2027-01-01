@@ -1,7 +1,8 @@
 //! Захват звука (системный звук и микрофон), сжатие в AAC и буфер пакетов.
 //!
-//! Каждая дорожка живёт в своём потоке: WASAPI -> выравнивание по часам ->
-//! кодер AAC -> кольцевой буфер. Время у звука и видео общее: счётчик
+//! Каждый источник живёт в своём потоке: WASAPI -> выравнивание по часам ->
+//! кодер AAC -> кольцевой буфер. Если источники сводятся в одну дорожку,
+//! между выравниванием и кодером стоит общий смеситель (`Mixer`). Время у звука и видео общее: счётчик
 //! QueryPerformanceCounter в единицах по 100 нс.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,6 +130,120 @@ impl Timeline {
     }
 }
 
+/// Сколько смеситель ждёт отставший источник, в отсчётах (300 мс).
+const MIX_WAIT: u64 = RATE as u64 * 3 / 10;
+
+/// Складывает звук нескольких источников в один поток.
+///
+/// У каждого источника свои кадры со своим временем; здесь они ложатся на
+/// общую сетку отсчётов и суммируются. Готовым считается участок, до которого
+/// дошли все источники; если один из них отстал (устройство отключили),
+/// его не ждут дольше `MIX_WAIT`.
+pub struct Mixer {
+    anchor: i64,
+    /// Сколько отсчётов уже выдано.
+    base: u64,
+    /// Сумма ещё не выданных отсчётов, начиная с `base` (по два канала).
+    sum: Vec<i16>,
+    /// До какого отсчёта дошёл каждый источник.
+    filled: Vec<u64>,
+}
+
+impl Mixer {
+    pub fn new(anchor: i64, sources: usize) -> Self {
+        Self { anchor, base: 0, sum: Vec::new(), filled: vec![0; sources] }
+    }
+
+    /// Добавляет кадр источника, начавшийся в момент `time`.
+    pub fn add(&mut self, source: usize, time: i64, pcm: &[u8]) {
+        let samples = (pcm.len() / BLOCK) as i64;
+        // До ближайшего отсчёта; кадры одного источника при этом должны
+        // стыковаться точно, иначе на стыке будет щелчок.
+        let mut first = ((time - self.anchor) as i128 * RATE as i128 + 5_000_000).div_euclid(10_000_000) as i64;
+        if (first - self.filled[source] as i64).abs() <= 2 {
+            first = self.filled[source] as i64;
+        }
+        // Все источники ушли далеко вперёд (компьютер спал): начинаем с нового места.
+        if first > self.base as i64 + RATE as i64 * 5 && self.filled.iter().all(|&f| f <= self.base + MIX_WAIT) {
+            self.base = first as u64;
+            self.sum.clear();
+        }
+        for (i, sample) in pcm.chunks_exact(2).enumerate() {
+            let position = first + (i / 2) as i64;
+            if position < self.base as i64 {
+                continue; // этот участок уже выдан без отставшего источника
+            }
+            let index = (position as u64 - self.base) as usize * 2 + i % 2;
+            if self.sum.len() <= index {
+                self.sum.resize(index + 1, 0);
+            }
+            self.sum[index] = self.sum[index].saturating_add(i16::from_le_bytes([sample[0], sample[1]]));
+        }
+        self.filled[source] = self.filled[source].max((first + samples).max(0) as u64);
+    }
+
+    /// Забирает очередной сведённый кадр из 1024 отсчётов вместе с его временем.
+    pub fn pop_frame(&mut self) -> Option<(i64, Vec<u8>)> {
+        let end = self.base + FRAME_SAMPLES;
+        let slowest = self.filled.iter().copied().min().unwrap_or(0);
+        let fastest = self.filled.iter().copied().max().unwrap_or(0);
+        if slowest < end && fastest < end + MIX_WAIT {
+            return None;
+        }
+        let take = (FRAME_SAMPLES as usize * 2).min(self.sum.len());
+        let mut frame: Vec<u8> = self.sum.drain(..take).flat_map(i16::to_le_bytes).collect();
+        frame.resize(FRAME_BYTES, 0);
+        let time = self.anchor + samples_to_time(self.base);
+        self.base = end;
+        Some((time, frame))
+    }
+}
+
+/// Общая дорожка нескольких источников: смеситель, кодер и буфер пакетов.
+struct MixSink {
+    mixer: Mixer,
+    encoder: Option<AacEncoder>,
+    ring: Arc<Mutex<Ring>>,
+    media_type: Arc<Mutex<Vec<u8>>>,
+}
+
+/// Куда источник отдаёт свои кадры.
+enum Output {
+    /// В собственную дорожку.
+    Own { encoder: AacEncoder, ring: Arc<Mutex<Ring>> },
+    /// В общую дорожку, под своим номером.
+    Mixed { sink: Arc<Mutex<MixSink>>, index: usize },
+}
+
+impl Output {
+    fn write(&mut self, time: i64, frame: &[u8], stats: &Stats) -> Result<()> {
+        match self {
+            Output::Own { encoder, ring } => encoder.encode(time, frame, |bytes, time, duration| {
+                ring.lock().unwrap().push(bytes, time, duration, true);
+                stats.packets.fetch_add(1, Ordering::Relaxed);
+            }),
+            Output::Mixed { sink, index } => {
+                let mut guard = sink.lock().unwrap();
+                let sink = &mut *guard;
+                sink.mixer.add(*index, time, frame);
+                while let Some((time, mixed)) = sink.mixer.pop_frame() {
+                    if sink.encoder.is_none() {
+                        let encoder = AacEncoder::new()?;
+                        *sink.media_type.lock().unwrap() = encoder.media_type.clone();
+                        sink.encoder = Some(encoder);
+                    }
+                    let ring = &sink.ring;
+                    sink.encoder.as_mut().unwrap().encode(time, &mixed, |bytes, time, duration| {
+                        ring.lock().unwrap().push(bytes, time, duration, true);
+                        stats.packets.fetch_add(1, Ordering::Relaxed);
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Source {
     /// Всё, что играет на устройстве вывода по умолчанию.
@@ -157,7 +272,7 @@ pub struct Stats {
     pub first_delay: AtomicU64,
 }
 
-/// Работающая звуковая дорожка.
+/// Работающий источник звука. У сведённых источников буфер и формат общие.
 pub struct Track {
     pub source: Source,
     pub ring: Arc<Mutex<Ring>>,
@@ -167,16 +282,73 @@ pub struct Track {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+fn new_ring(window_secs: u32) -> Arc<Mutex<Ring>> {
+    // Места с запасом: кадры AAC бывают заметно больше среднего.
+    let capacity = AAC_BYTES_PER_SEC as usize * window_secs as usize * 2 + (64 << 10);
+    Arc::new(Mutex::new(Ring::new(capacity, window_secs)))
+}
+
+/// Запускает источники, сведённые в одну дорожку.
+pub fn start_mixed(sources: &[Source], window_secs: u32, stop: Arc<AtomicBool>) -> Vec<Track> {
+    let ring = new_ring(window_secs);
+    let media_type = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::new(Mutex::new(MixSink {
+        mixer: Mixer::new(now(), sources.len()),
+        encoder: None,
+        ring: ring.clone(),
+        media_type: media_type.clone(),
+    }));
+    sources
+        .iter()
+        .enumerate()
+        .map(|(index, &source)| {
+            let stats = Arc::new(Stats::default());
+            let thread = {
+                let (sink, stats, stop) = (SendSink(sink.clone()), stats.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let sink = sink;
+                    run(source, Output::Mixed { sink: sink.0, index }, &stats, stop)
+                })
+            };
+            Track { source, ring: ring.clone(), media_type: media_type.clone(), stats, thread: Some(thread) }
+        })
+        .collect()
+}
+
+/// Кодер внутри общей дорожки — объект COM свободной модели: им можно
+/// пользоваться из любого потока, если вызовы идут по очереди (их стережёт замок).
+struct SendSink(Arc<Mutex<MixSink>>);
+unsafe impl Send for SendSink {}
+
+/// Буферы и форматы дорожек для записи клипа: сведённые источники дают одну.
+pub fn clip_tracks(tracks: &[Track]) -> Vec<(Arc<Mutex<Ring>>, Arc<Mutex<Vec<u8>>>)> {
+    let mut unique: Vec<(Arc<Mutex<Ring>>, Arc<Mutex<Vec<u8>>>)> = Vec::new();
+    for track in tracks {
+        if !unique.iter().any(|(ring, _)| Arc::ptr_eq(ring, &track.ring)) {
+            unique.push((track.ring.clone(), track.media_type.clone()));
+        }
+    }
+    unique
+}
+
 impl Track {
     pub fn start(source: Source, window_secs: u32, stop: Arc<AtomicBool>) -> Self {
-        // Места с запасом: кадры AAC бывают заметно больше среднего.
-        let capacity = AAC_BYTES_PER_SEC as usize * window_secs as usize * 2 + (64 << 10);
-        let ring = Arc::new(Mutex::new(Ring::new(capacity, window_secs)));
+        let ring = new_ring(window_secs);
         let media_type = Arc::new(Mutex::new(Vec::new()));
         let stats = Arc::new(Stats::default());
         let thread = {
             let (ring, media_type, stats) = (ring.clone(), media_type.clone(), stats.clone());
-            std::thread::spawn(move || run(source, ring, media_type, stats, stop))
+            std::thread::spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                let encoder = match AacEncoder::new() {
+                    Ok(e) => e,
+                    Err(e) => return eprintln!("{}: кодер AAC не создан: {e}", source.label()),
+                };
+                *media_type.lock().unwrap() = encoder.media_type.clone();
+                run(source, Output::Own { encoder, ring }, &stats, stop)
+            })
         };
         Self { source, ring, media_type, stats, thread: Some(thread) }
     }
@@ -188,26 +360,14 @@ impl Track {
     }
 }
 
-fn run(
-    source: Source,
-    ring: Arc<Mutex<Ring>>,
-    media_type: Arc<Mutex<Vec<u8>>>,
-    stats: Arc<Stats>,
-    stop: Arc<AtomicBool>,
-) {
+fn run(source: Source, mut output: Output, stats: &Stats, stop: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut encoder = match AacEncoder::new() {
-        Ok(e) => e,
-        Err(e) => return eprintln!("{}: кодер AAC не создан: {e}", source.label()),
-    };
-    *media_type.lock().unwrap() = encoder.media_type.clone();
-
     let mut timeline = Timeline::new(now());
     let mut complained = false;
     while !stop.load(Ordering::Relaxed) {
-        let result = capture(source, &mut timeline, &mut encoder, &ring, &stats, &stop);
+        let result = capture(source, &mut timeline, &mut output, stats, &stop);
         if let Err(e) = result {
             if !complained {
                 eprintln!("{}: устройство недоступно ({e}); жду, пока появится", source.label());
@@ -227,8 +387,7 @@ fn run(
 fn capture(
     source: Source,
     timeline: &mut Timeline,
-    encoder: &mut AacEncoder,
-    ring: &Mutex<Ring>,
+    output: &mut Output,
     stats: &Stats,
     stop: &AtomicBool,
 ) -> Result<()> {
@@ -262,10 +421,11 @@ fn capture(
         client.Start()?;
         stats.opened.fetch_add(1, Ordering::Relaxed);
 
-        // Отладка: несжатый системный звук в файл, чтобы отделить сдвиг
-        // захвата от сдвига кодера.
+        // Отладка: несжатый звук источника в файл (микрофон — с окончанием .mic),
+        // чтобы сравнить его с тем, что попало в клип.
         let mut dump = match (source, std::env::var("CLIPPER_DUMP_PCM")) {
             (Source::System, Ok(path)) => std::fs::File::create(path).ok(),
+            (Source::Microphone, Ok(path)) => std::fs::File::create(path + ".mic").ok(),
             _ => None,
         };
         let mut dump_started = false;
@@ -297,14 +457,11 @@ fn capture(
                     use std::io::Write;
                     if !dump_started {
                         dump_started = true;
-                        println!("PCMSTART {time}");
+                        println!("PCMSTART {} {time}", matches!(source, Source::Microphone) as u8);
                     }
                     let _ = file.write_all(&frame);
                 }
-                encoder.encode(time, &frame, |bytes, time, duration| {
-                    ring.lock().unwrap().push(bytes, time, duration, true);
-                    stats.packets.fetch_add(1, Ordering::Relaxed);
-                })?;
+                output.write(time, &frame, stats)?;
             }
             stats.silence_samples.store(timeline.silence_samples, Ordering::Relaxed);
             stats.dropped_samples.store(timeline.dropped_samples, Ordering::Relaxed);
@@ -413,6 +570,68 @@ mod tests {
 
     fn frames(timeline: &mut Timeline) -> Vec<(i64, Vec<u8>)> {
         std::iter::from_fn(|| timeline.pop_frame()).collect()
+    }
+
+    fn pcm(value: i16, samples: usize) -> Vec<u8> {
+        std::iter::repeat(value.to_le_bytes()).take(samples * 2).flatten().collect()
+    }
+
+    fn first_sample(frame: &[u8], sample: usize) -> i16 {
+        i16::from_le_bytes([frame[sample * BLOCK], frame[sample * BLOCK + 1]])
+    }
+
+    #[test]
+    fn mixer_sums_sources_on_a_common_grid() {
+        let mut m = Mixer::new(0, 2);
+        // Второй источник начинается на 100 отсчётов позже первого.
+        let late = samples_to_time(100);
+        for i in 0..4u64 {
+            m.add(0, samples_to_time(i * 1024), &pcm(1000, 1024));
+            m.add(1, late + samples_to_time(i * 1024), &pcm(200, 1024));
+        }
+        let (time, frame) = m.pop_frame().unwrap();
+        assert_eq!(time, 0);
+        assert_eq!(first_sample(&frame, 0), 1000);
+        assert_eq!(first_sample(&frame, 99), 1000);
+        assert_eq!(first_sample(&frame, 100), 1200);
+        // Стыки кадров второго источника без щелчков: везде ровно сумма.
+        let mut all = frame;
+        while let Some((_, frame)) = m.pop_frame() {
+            all.extend(frame);
+        }
+        assert_eq!(all.len(), 4 * FRAME_BYTES);
+        assert!((100..4096).all(|s| first_sample(&all, s) == 1200));
+    }
+
+    #[test]
+    fn mixer_clips_instead_of_wrapping() {
+        let mut m = Mixer::new(0, 2);
+        m.add(0, 0, &pcm(30_000, 1024));
+        m.add(1, 0, &pcm(30_000, 1024));
+        let (_, frame) = m.pop_frame().unwrap();
+        assert_eq!(first_sample(&frame, 0), i16::MAX);
+    }
+
+    #[test]
+    fn mixer_does_not_wait_for_missing_source_forever() {
+        let mut m = Mixer::new(0, 2);
+        // Микрофон отключён: приходит только первый источник.
+        m.add(0, 0, &pcm(500, 1024));
+        assert!(m.pop_frame().is_none());
+        for i in 1..20u64 {
+            m.add(0, samples_to_time(i * 1024), &pcm(500, 1024));
+        }
+        let out: Vec<_> = std::iter::from_fn(|| m.pop_frame()).collect();
+        // Выдано всё, кроме последних 300 мс ожидания.
+        assert_eq!(out.len(), (20 * 1024 - MIX_WAIT as usize) / 1024);
+        assert_eq!(out[1].0 - out[0].0, 213_333);
+        assert!(out.iter().all(|(_, f)| first_sample(f, 0) == 500));
+        // Источник вернулся с опозданием: выданный участок не трогаем, новый сводим.
+        m.add(1, samples_to_time(19 * 1024), &pcm(7, 1024));
+        m.add(0, samples_to_time(20 * 1024), &pcm(500, 1024));
+        m.add(1, samples_to_time(20 * 1024), &pcm(7, 1024));
+        let rest: Vec<_> = std::iter::from_fn(|| m.pop_frame()).collect();
+        assert_eq!(first_sample(&rest.last().unwrap().1, 0), 507);
     }
 
     #[test]
