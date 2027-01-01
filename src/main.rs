@@ -153,6 +153,7 @@ fn parse_args() -> Args {
                 a.codec = match val().as_str() {
                     "h264" => encode::Codec::H264,
                     "hevc" => encode::Codec::Hevc,
+                    "av1" => encode::Codec::Av1,
                     _ => usage(),
                 }
             }
@@ -238,6 +239,7 @@ fn apply_setting(a: &mut Args, key: &str, value: &str) -> bool {
             a.codec = match value {
                 "h264" => encode::Codec::H264,
                 "hevc" => encode::Codec::Hevc,
+                "av1" => encode::Codec::Av1,
                 _ => return false,
             };
             true
@@ -270,7 +272,7 @@ fn usage() -> ! {
          \x20 --buffer N              сколько секунд хранить (по умолчанию 30)\n\
          \x20 --hotkey СОЧЕТАНИЕ      клавиши сохранения (по умолчанию ctrl+alt+f9)\n\
          \x20 --dir ПАПКА             куда класть клипы (по умолчанию Видео\\clipper)\n\
-         \x20 --bitrate МБИТ          битрейт (по умолчанию 20), --fps N (60), --codec h264|hevc\n\
+         \x20 --bitrate МБИТ          битрейт (по умолчанию 20), --fps N (60), --codec h264|hevc|av1\n\
          \x20 --keyframe N            ключевой кадр каждые N секунд (по умолчанию 2)\n\
          \x20 --no-mic, --no-audio    не писать микрофон; не писать звук совсем\n\
          \x20 --no-mix                микрофон отдельной второй дорожкой, а не вместе с игрой\n\
@@ -366,6 +368,7 @@ fn run(args: &Args) -> Result<()> {
         let component = match args.codec {
             encode::Codec::H264 => "AMFVideoEncoderVCE_AVC",
             encode::Codec::Hevc => "AMFVideoEncoder_HEVC",
+            encode::Codec::Av1 => "AMFVideoEncoder_AV1",
         };
         amfprobe::run(&gpu, component);
         return Ok(());

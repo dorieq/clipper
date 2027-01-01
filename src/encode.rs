@@ -16,6 +16,7 @@ use crate::capture::Gpu;
 pub enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 
 pub struct Encoder {
@@ -48,6 +49,7 @@ impl Codec {
         match self {
             Codec::H264 => MFVideoFormat_H264,
             Codec::Hevc => MFVideoFormat_HEVC,
+            Codec::Av1 => MFVideoFormat_AV1,
         }
     }
 }

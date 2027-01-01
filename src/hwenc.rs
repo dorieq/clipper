@@ -417,6 +417,7 @@ fn nal_units(codec: Codec, data: &[u8]) -> impl Iterator<Item = (usize, u8)> + '
                 let kind = match codec {
                     Codec::H264 => header & 0x1f,
                     Codec::Hevc => (header >> 1) & 0x3f,
+                    Codec::Av1 => return None, // у AV1 другое устройство потока
                 };
                 return Some((start, kind));
             }
@@ -430,6 +431,7 @@ fn is_slice(codec: Codec, kind: u8) -> bool {
     match codec {
         Codec::H264 => (1..=5).contains(&kind),
         Codec::Hevc => kind < 32,
+        Codec::Av1 => false,
     }
 }
 
@@ -440,6 +442,7 @@ pub fn starts_with_keyframe(codec: Codec, data: &[u8]) -> bool {
         .is_some_and(|(_, kind)| match codec {
             Codec::H264 => kind == 5,
             Codec::Hevc => (16..=21).contains(&kind),
+            Codec::Av1 => false,
         })
 }
 
@@ -448,6 +451,7 @@ pub fn parameter_sets(codec: Codec, data: &[u8]) -> &[u8] {
     let is_parameter_set = |kind: u8| match codec {
         Codec::H264 => kind == 7 || kind == 8,
         Codec::Hevc => (32..=34).contains(&kind),
+        Codec::Av1 => false,
     };
     let mut start = None;
     for (offset, kind) in nal_units(codec, data) {
