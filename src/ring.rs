@@ -101,6 +101,36 @@ impl Ring {
         true
     }
 
+    /// Возвращает системе память под свободной частью массива.
+    ///
+    /// Запись идёт по кругу, поэтому со временем оказываются тронутыми все
+    /// страницы массива, хотя живых данных в нём меньше: вместимость берётся
+    /// с запасом. Содержимое свободной части никому не нужно, так что её
+    /// страницы можно отдать; при следующей записи система выдаст новые.
+    pub fn release_free(&mut self) {
+        const PAGE: usize = 4096;
+        let cap = self.data.len();
+        let free = cap - self.used;
+        if free < PAGE * 2 {
+            return;
+        }
+        // Свободная часть начинается с места следующей записи и может
+        // переходить через конец массива: тогда это два куска.
+        let first = free.min(cap - self.head);
+        let base = self.data.as_mut_ptr() as usize;
+        for (offset, len) in [(self.head, first), (0, free - first)] {
+            // Только целые страницы, полностью лежащие в свободном куске.
+            let start = (base + offset).div_ceil(PAGE) * PAGE;
+            let end = (base + offset + len) / PAGE * PAGE;
+            if end > start {
+                unsafe {
+                    let pages = std::slice::from_raw_parts_mut(start as *mut u8, end - start);
+                    windows::Win32::System::Memory::DiscardVirtualMemory(pages);
+                }
+            }
+        }
+    }
+
     fn pop_front(&mut self) {
         if let Some(p) = self.packets.pop_front() {
             self.used -= p.len;
@@ -188,6 +218,25 @@ mod tests {
             let bytes = &clip.data[p.offset..p.offset + p.len];
             assert!(bytes.iter().all(|&b| b == bytes[0]), "пакет перемешан с соседним");
         }
+    }
+
+    #[test]
+    fn releasing_free_space_keeps_live_packets() {
+        // Массив в мегабайт, пакеты по 37 КБ: свободная часть всё время
+        // переезжает и регулярно переходит через конец массива.
+        let mut ring = Ring::new(1 << 20, 2);
+        for i in 0..400u32 {
+            assert!(push(&mut ring, (i % 251) as u8, 37_000, i as i64 * SEC / 10, i % 5 == 0));
+            ring.release_free();
+            if i % 7 == 0 {
+                let clip = ring.snapshot(2).unwrap();
+                check(&clip);
+                let last = clip.packets.last().unwrap();
+                assert_eq!(clip.data[last.offset], (i % 251) as u8);
+                assert_eq!(clip.data[last.offset + last.len - 1], (i % 251) as u8);
+            }
+        }
+        assert!(ring.used() < ring.capacity());
     }
 
     #[test]

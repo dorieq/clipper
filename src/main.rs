@@ -628,6 +628,8 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
     // в память вернутся только страницы, которые запись реально использует.
     let mut trim_at = args.trim.then(|| started_at + Duration::from_secs(3));
     let mut report_at = started_at + Duration::from_secs(10);
+    // Раз в секунду отдаём системе память под свободной частью буфера.
+    let mut release_at = started_at + Duration::from_secs(1);
 
     let mut picker = FramePicker::new(args.fps);
     let (mut submitted, mut dropped, mut clips) = (0u64, 0u64, 0u32);
@@ -643,6 +645,10 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
             trim_at = None;
             stats::stage("прогрев (3 с работы)");
             stats::trim();
+        }
+        if now >= release_at {
+            release_at = now + Duration::from_secs(1);
+            ring.release_free();
         }
         if args.diag && now >= report_at {
             report_at = now + Duration::from_secs(10);
