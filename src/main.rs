@@ -16,6 +16,7 @@
 mod amfprobe;
 mod animate;
 mod audio;
+mod bench;
 mod autostart;
 mod capture;
 mod clicktest;
@@ -90,6 +91,8 @@ struct Args {
     /// Проиграть столько тестовых щелчков и выйти.
     click_test: Option<u32>,
     animate: Option<u64>,
+    bench_load: Option<u64>,
+    bench_steps: u32,
 }
 
 fn parse_args() -> Args {
@@ -119,6 +122,8 @@ fn parse_args() -> Args {
         probe_amf: false,
         click_test: None,
         animate: None,
+        bench_load: None,
+        bench_steps: 64,
     };
     // Сначала файл настроек, затем командная строка: она сильнее.
     let (settings, problems) = config::load();
@@ -177,6 +182,8 @@ fn parse_args() -> Args {
             "--diag" => a.diag = true,
             "--probe" => a.probe = true,
             "--probe-amf" => a.probe_amf = true,
+            "--bench-load" => a.bench_load = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--bench-steps" => a.bench_steps = val().parse().unwrap_or_else(|_| usage()),
             "--animate" => a.animate = Some(val().parse().unwrap_or_else(|_| usage())),
             "--click-test" => a.click_test = Some(val().parse().unwrap_or_else(|_| usage())),
             "--adapter" => a.adapter = Some(val().parse().unwrap_or_else(|_| usage())),
@@ -279,7 +286,8 @@ fn usage() -> ! {
          отладка: [--diag] память и стек при сбое, [--no-trim], [--adapter N], [--probe], [--probe-amf],\n\
          \x20        [--seconds N] завершить буфер через N секунд,\n\
          \x20        [--click-test N] проиграть N тихих щелчков и напечатать их время,\n\
-         \x20        [--animate N] N секунд показывать окно, меняющееся на каждом обновлении экрана"
+         \x20        [--animate N] N секунд показывать окно, меняющееся на каждом обновлении экрана,\n\
+         \x20        [--bench-load N] N секунд нагружать видеокарту и считать FPS, [--bench-steps N] тяжесть"
     );
     std::process::exit(2)
 }
@@ -351,6 +359,9 @@ fn run(args: &Args) -> Result<()> {
     let gpu = capture::Gpu::for_primary_monitor(args.adapter)?;
     println!("видеокарта: {}", gpu.adapter_name);
     stats::stage("устройство D3D11");
+    if let Some(seconds) = args.bench_load {
+        return bench::run(&gpu, seconds, args.bench_steps);
+    }
     if args.probe_amf {
         let component = match args.codec {
             encode::Codec::H264 => "AMFVideoEncoderVCE_AVC",
