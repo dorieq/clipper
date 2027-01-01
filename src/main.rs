@@ -70,6 +70,8 @@ struct Args {
     mix: bool,
     /// Показывать уведомление о сохранённом клипе.
     notify: bool,
+    /// Подавать звуковой сигнал при сохранении клипа.
+    sound: bool,
     /// Обрезка клипа: `Some(None)` — самый свежий клип в папке.
     edit: Option<Option<String>>,
     /// Границы куска в секундах: с ними обрезка идёт без окна.
@@ -109,6 +111,7 @@ fn parse_args() -> Args {
         mic: true,
         mix: true,
         notify: true,
+        sound: true,
         edit: None,
         from: None,
         to: None,
@@ -174,6 +177,7 @@ fn parse_args() -> Args {
             "--to" => a.to = Some(val().parse().unwrap_or_else(|_| usage())),
             "--mute" => a.mute = true,
             "--no-notify" => a.notify = false,
+            "--no-sound" => a.sound = false,
             "--no-audio" => a.audio = false,
             "--no-mic" => a.mic = false,
             "--no-mix" => a.mix = false,
@@ -227,6 +231,7 @@ fn apply_setting(a: &mut Args, key: &str, value: &str) -> bool {
         "mic" => flag(value, &mut a.mic),
         "mix" => flag(value, &mut a.mix),
         "notify" => flag(value, &mut a.notify),
+        "sound" => flag(value, &mut a.sound),
         "hotkey" => {
             a.hotkey = value.to_string();
             control::parse_hotkey(value).is_some()
@@ -276,7 +281,7 @@ fn usage() -> ! {
          \x20 --keyframe N            ключевой кадр каждые N секунд (по умолчанию 2)\n\
          \x20 --no-mic, --no-audio    не писать микрофон; не писать звук совсем\n\
          \x20 --no-mix                микрофон отдельной второй дорожкой, а не вместе с игрой\n\
-         \x20 --no-notify             не показывать уведомление о сохранённом клипе\n\
+         \x20 --no-notify, --no-sound не показывать уведомление; не подавать звуковой сигнал\n\
          \x20 те же настройки лежат в файле clipper.toml рядом с программой\n\
          clipper --edit [ФАЙЛ]        окно просмотра и обрезки клипа (без файла — самый свежий)\n\
          \x20 --from С --to С         обрезать без окна: границы куска в секундах\n\
@@ -504,12 +509,17 @@ fn clip_path(dir: &str) -> String {
         "{dir}\\clip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
+    // Клип пишется в файл не сразу, поэтому выданные имена запоминаем:
+    // иначе два сохранения в одну секунду получат одно имя и затрут друг друга.
+    static TAKEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut taken = TAKEN.lock().unwrap();
     let mut path = format!("{base}.mp4");
     let mut n = 2;
-    while std::path::Path::new(&path).exists() {
+    while std::path::Path::new(&path).exists() || taken.contains(&path) {
         path = format!("{base}_{n}.mp4");
         n += 1;
     }
+    taken.push(path.clone());
     path
 }
 
@@ -621,6 +631,7 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
 
     let mut picker = FramePicker::new(args.fps);
     let (mut submitted, mut dropped, mut clips) = (0u64, 0u64, 0u32);
+    let mut last_save: Option<Instant> = None;
     let mut savers: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
     loop {
@@ -661,11 +672,19 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
                 enc.poll(&mut ring)?;
             }
             Ok(Event::Save) => {
+                // Повторные нажатия подряд дали бы почти одинаковые клипы.
+                if last_save.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    continue;
+                }
+                last_save = Some(Instant::now());
                 enc.poll(&mut ring)?;
                 let end = audio::now();
                 match ring.snapshot_at(end, args.buffer_secs) {
                     Some(clip) => {
                         clips += 1;
+                        if args.sound {
+                            tray::play_saved_sound();
+                        }
                         let path = clip_path(&dir);
                         // Клип начинается с ключевого кадра, поэтому может быть
                         // длиннее окна, но не больше чем на одну группу кадров.

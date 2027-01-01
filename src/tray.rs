@@ -58,6 +58,47 @@ static PENDING: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// Клип, о котором говорит последнее уведомление: по щелчку он откроется в окне обрезки.
 static BALLOON_CLIP: Mutex<Option<String>> = Mutex::new(None);
 
+/// Короткий тихий сигнал «клип сохраняется». В игре на весь экран Windows
+/// прячет уведомления, и без звука непонятно, сработало ли нажатие.
+pub fn play_saved_sound() {
+    use std::sync::OnceLock;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    static WAVE: OnceLock<Vec<u8>> = OnceLock::new();
+    let wave = WAVE.get_or_init(|| {
+        // Два коротких тона вверх: 44,1 кГц, 16 бит, моно.
+        const RATE: u32 = 44_100;
+        let mut samples: Vec<i16> = Vec::new();
+        for (frequency, length) in [(880.0f32, 0.07f32), (1320.0, 0.11)] {
+            let count = (RATE as f32 * length) as usize;
+            for i in 0..count {
+                let t = i as f32 / RATE as f32;
+                // Плавное начало и затухание, чтобы не было щелчков.
+                let envelope = (i as f32 / 200.0).min(1.0) * (1.0 - i as f32 / count as f32);
+                samples.push(((t * frequency * std::f32::consts::TAU).sin() * envelope * 0.18 * 32767.0) as i16);
+            }
+        }
+        let data = samples.len() as u32 * 2;
+        let mut wave = Vec::with_capacity(44 + data as usize);
+        wave.extend_from_slice(b"RIFF");
+        wave.extend_from_slice(&(36 + data).to_le_bytes());
+        wave.extend_from_slice(b"WAVEfmt ");
+        wave.extend_from_slice(&16u32.to_le_bytes());
+        wave.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wave.extend_from_slice(&1u16.to_le_bytes()); // моно
+        wave.extend_from_slice(&RATE.to_le_bytes());
+        wave.extend_from_slice(&(RATE * 2).to_le_bytes());
+        wave.extend_from_slice(&2u16.to_le_bytes());
+        wave.extend_from_slice(&16u16.to_le_bytes());
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&data.to_le_bytes());
+        wave.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        wave
+    });
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(wave.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
 /// Открывает окно обрезки отдельным процессом: его память не ложится на буфер.
 fn open_editor(clip: Option<&str>, clips_dir: &str) {
     let Ok(exe) = std::env::current_exe() else { return };
