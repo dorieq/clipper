@@ -1,0 +1,9 @@
+# Локальные пути этой машины.
+# Исходники лежат в WSL, а сборка идёт компилятором Windows, поэтому
+# результаты складываются на диск Windows: так сборка заметно быстрее.
+[build]
+target-dir = "C:/Users/karas/clipper-target"
+
+# Rust поставлен в варианте gnullvm (без Visual Studio); компоновщик из llvm-mingw.
+[target.x86_64-pc-windows-gnullvm]
+linker = "C:/Users/karas/llvm-mingw/bin/x86_64-w64-mingw32-clang.exe"
