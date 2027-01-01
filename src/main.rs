@@ -14,6 +14,7 @@
 #![windows_subsystem = "windows"]
 
 mod amfprobe;
+mod animate;
 mod audio;
 mod autostart;
 mod capture;
@@ -88,6 +89,7 @@ struct Args {
     probe_amf: bool,
     /// Проиграть столько тестовых щелчков и выйти.
     click_test: Option<u32>,
+    animate: Option<u64>,
 }
 
 fn parse_args() -> Args {
@@ -116,6 +118,7 @@ fn parse_args() -> Args {
         probe: false,
         probe_amf: false,
         click_test: None,
+        animate: None,
     };
     // Сначала файл настроек, затем командная строка: она сильнее.
     let (settings, problems) = config::load();
@@ -174,6 +177,7 @@ fn parse_args() -> Args {
             "--diag" => a.diag = true,
             "--probe" => a.probe = true,
             "--probe-amf" => a.probe_amf = true,
+            "--animate" => a.animate = Some(val().parse().unwrap_or_else(|_| usage())),
             "--click-test" => a.click_test = Some(val().parse().unwrap_or_else(|_| usage())),
             "--adapter" => a.adapter = Some(val().parse().unwrap_or_else(|_| usage())),
             // Путь к клипу сразу после --edit.
@@ -274,7 +278,8 @@ fn usage() -> ! {
          clipper --out файл.mp4       просто записать экран в файл: [--seconds N] [--size ШxВ]\n\
          отладка: [--diag] память и стек при сбое, [--no-trim], [--adapter N], [--probe], [--probe-amf],\n\
          \x20        [--seconds N] завершить буфер через N секунд,\n\
-         \x20        [--click-test N] проиграть N тихих щелчков и напечатать их время"
+         \x20        [--click-test N] проиграть N тихих щелчков и напечатать их время,\n\
+         \x20        [--animate N] N секунд показывать окно, меняющееся на каждом обновлении экрана"
     );
     std::process::exit(2)
 }
@@ -336,6 +341,9 @@ fn run(args: &Args) -> Result<()> {
     if let Some(clip) = &args.edit {
         return run_edit(args, clip.clone());
     }
+    if let Some(seconds) = args.animate {
+        return animate::run(seconds);
+    }
     if let Some(count) = args.click_test {
         return clicktest::run(count, 0.1);
     }
@@ -369,11 +377,16 @@ struct FramePicker {
     interval: i64,
     last: i64,
     skipped: u64,
+    /// Сколько времени картинка на экране не менялась (по 100 нс). Windows
+    /// отдаёт кадр, только когда экран изменился, так что это не потери.
+    idle: i64,
+    /// Сколько раз между соседними кадрами прошло столько миллисекунд (для --diag).
+    gaps: [u32; 64],
 }
 
 impl FramePicker {
     fn new(fps: u32) -> Self {
-        Self { interval: 10_000_000 / fps as i64, last: i64::MIN, skipped: 0 }
+        Self { interval: 10_000_000 / fps as i64, last: i64::MIN, skipped: 0, idle: 0, gaps: [0; 64] }
     }
 
     /// Возвращает текстуру кадра и его время по общим часам (по 100 нс).
@@ -402,7 +415,34 @@ impl FramePicker {
 
     /// Кадр ушёл кодеру: следующий берём не раньше чем через интервал.
     fn accepted(&mut self, time: i64) {
+        if self.last != i64::MIN {
+            let gap = time - self.last;
+            if gap > self.interval * 3 / 2 {
+                self.idle += gap - self.interval;
+            }
+            let ms = ((gap + 5_000) / 10_000).clamp(0, 63) as usize;
+            self.gaps[ms] += 1;
+        }
         self.last = time;
+    }
+
+    /// Итог по частоте: средняя и та, что была, пока картинка менялась.
+    fn rate_text(&self, submitted: u64, elapsed: f64) -> String {
+        let idle = self.idle as f64 / 1e7;
+        let active = (elapsed - idle).max(0.001);
+        format!(
+            "{:.1} кадров/с, пока картинка менялась; она стояла {:.1} с из {elapsed:.1} с, в среднем {:.1} кадров/с",
+            submitted as f64 / active,
+            idle,
+            submitted as f64 / elapsed
+        )
+    }
+
+    /// Самые частые промежутки между кадрами: «мс×сколько раз».
+    fn gaps_text(&self) -> String {
+        let mut gaps: Vec<(usize, u32)> = self.gaps.iter().copied().enumerate().filter(|g| g.1 > 0).collect();
+        gaps.sort_by_key(|g| std::cmp::Reverse(g.1));
+        gaps.iter().take(8).map(|(ms, n)| format!("{ms} мс×{n}")).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -717,10 +757,13 @@ fn run_buffer(args: &Args, gpu: &capture::Gpu) -> Result<()> {
         stats::dump("конец работы, всё ещё запущено");
     }
     println!(
-        "кадров отдано кодеру: {submitted} за {elapsed:.1} с ({:.1} кадров/с), пропущено лишних: {}, потеряно: {dropped}",
-        submitted as f64 / elapsed,
+        "кадров отдано кодеру: {submitted} ({}), пропущено лишних: {}, потеряно: {dropped}",
+        picker.rate_text(submitted, elapsed),
         picker.skipped
     );
+    if args.diag {
+        println!("промежутки между кадрами: {}", picker.gaps_text());
+    }
     println!(
         "пакетов получено: {} (ключевых {}), средний битрейт {:.1} Мбит/с; клипов сохранено: {clips}",
         enc.packets,
